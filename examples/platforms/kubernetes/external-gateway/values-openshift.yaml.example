@@ -1,0 +1,58 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+#
+# OpenShift overlay for an operator-managed high-availability OpenShell gateway.
+# Pass after values.yaml:
+#   helm upgrade --install openshell oci://quay.io/ai-openshell/charts/openshell \
+#     --version 0.1.10 -n openshell -f values.yaml -f values-openshift.yaml
+#
+# OpenShift assigns UIDs and fsGroup per project under the `restricted-v2` SCC
+# and exposes the gateway through a TLS-passthrough Route, which lets the
+# gateway terminate its own TLS (and optional mTLS) without a Gateway API proxy.
+#
+# Copy to values-openshift.yaml and replace `openshiftRoute.host`, the matching
+# external hostname in `certManager.serverDnsNames`, and
+# `certManager.serverIssuerRef` for your cert-manager issuer.
+
+grpcRoute:
+  enabled: false
+  backendTLSPolicy:
+    enabled: false
+
+openshiftRoute:
+  enabled: true
+  host: openshell.apps.example.com
+
+server:
+  disableTls: false
+  tls:
+    # A passthrough Route forwards client TLS directly to the gateway pod, so
+    # you can keep OIDC-only HTTPS (`enableMtls: false`) or turn on mTLS
+    # (`enableMtls: true`) for clients that present a client certificate.
+    enableMtls: false
+
+certManager:
+  # The chart always issues an internal server certificate with internal SANs
+  # from its own CA for supervisors and peers. `serverIssuerRef` adds a second
+  # external SNI certificate for the Route host; list only externally-resolvable
+  # hostnames in `serverDnsNames`.
+  serverIssuerRef:
+    name: cluster-ca-issuer
+    kind: ClusterIssuer
+    group: cert-manager.io
+  serverDnsNames:
+    - openshell.apps.example.com
+
+# Leave UID and fsGroup unset so OpenShift admission assigns the project's
+# restricted-v2 range to both gateway and supervisor pods.
+podSecurityContext:
+  fsGroup: null
+
+securityContext:
+  runAsUser: null
+
+supervisor:
+  podSecurityContext:
+    runAsUser: null
+    runAsGroup: null
+    fsGroup: null

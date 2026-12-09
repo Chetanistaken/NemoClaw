@@ -19,6 +19,7 @@ Choose an example, copy it to your own deployment directory, and replace the val
 | [in-cluster-vllm.yaml](vllm/in-cluster-vllm.yaml) | Managed, `development` profile | One OpenClaw agent on a vLLM server you run, with a key | [A model server in the cluster](../../../docs/build-deploy/kubernetes.md#using-a-model-server-in-the-cluster) |
 | [in-cluster-ollama.yaml](ollama/in-cluster-ollama.yaml) | Managed, `development` profile | One OpenClaw agent on an Ollama server you run, without a key | The same, for a server without a key |
 | [external-gateway.yaml](external-gateway.yaml) | External | Three OpenClaw agents on an inference endpoint you name | [An external gateway](../../../docs/build-deploy/kubernetes.md#deploying-with-an-external-gateway), reached with TLS and a bearer token |
+| [external-gateway/](external-gateway/README.md) | External (operator templates) | Operator-managed OpenShell Helm values, PDB, and PodMonitor | High-availability external gateway templates for Kubernetes (Gateway API) and OpenShift (passthrough Route) |
 | [Multi-tenancy](multi-tenancy/README.md) | External, OIDC | One Hermes agent per team on hosted NVIDIA inference | Apply one tenant inventory and a shared template, let one team change its assistant through Git, and add a team while preserving existing namespaces and data |
 | [gpu-autoscaling/](gpu-autoscaling/README.md) | Managed, `development` or `oidc` profile | OpenClaw and Hermes on GPU inference pods that Kubernetes scales | One sandbox per user on a shared, autoscaled model Service, with a load script |
 
@@ -27,8 +28,9 @@ Choose an example, copy it to your own deployment directory, and replace the val
 
 ## What Is Tested
 
-Unit tests check every YAML file here against the schema and compile it.
-Integration scenarios plan `hosted-nvidia.yaml` and `hosted-nvidia.tf`, and run `external-gateway.yaml` against a fake gateway.
+Unit tests check every YAML file here against the schema and compile it, and parse every `.yaml.example` file here as a YAML mapping.
+Contract tests render `external-gateway/values.yaml.example` and `external-gateway/values-openshift.yaml.example` against NemoClaw's pinned OpenShell Helm chart and check the `PodDisruptionBudget` and `PodMonitor` selectors against the rendered Deployment.
+Integration scenarios plan `hosted-nvidia.yaml` and `hosted-nvidia.tf`, and run `external-gateway.yaml` against a fake gateway with mutual TLS and bearer token verification.
 No CI job deploys these files to a cluster: the live kind suite deploys its own documents in [crates/nemoclaw-e2e/cases](../../../crates/nemoclaw-e2e/cases).
 
 For each configuration, follow the linked cluster guide, copy the file, replace its deployment UID and listed environment values, and run the [shared lifecycle procedure](../../README.md#prepare-and-run-a-yaml-example).
