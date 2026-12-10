@@ -15,15 +15,41 @@ To run the `openshell` commands below against a deployment, use `nemoclaw osh --
 The SDK and OpenTofu manage these files.
 They are implementation details for identifying retained state, not a manual editing interface.
 
+### Needed to Restore
+
+Include these files in every backup of a deployment's state directory.
+
 | Location under the state directory | Purpose |
 |---|---|
 | `intent.json` | Desired document, ownership generations, digest, and operation progress |
-| `intent.json.backup` | `intent.json` from before the last operation that changed it; NemoClaw never reads it |
-| `deployment.lock` | Excludes concurrent NemoClaw operations on this state directory |
 | `terraform.tfstate` | OpenTofu resource state and durable bindings |
-| `main.tf.json`, `providers.tfrc` | SDK-generated graph and provider configuration |
-| `helm-recovery.json` | Private checkpoint for a bound Helm release during destroy; keep it with the OpenTofu state until recovery or removal completes |
-| `kubernetes/` | Managed Kubernetes ownership receipt, development issuer key material, and gateway client credentials |
+| `helm-recovery.json` | Private checkpoint for a bound Helm release during destroy; keep it with the OpenTofu state whenever present until recovery or removal completes |
+| `kubernetes/` | Managed Kubernetes ownership receipt, development issuer key material, and gateway client credentials; include it for a managed Kubernetes or OpenShift deployment |
+
+### For Support
+
+Keep these files for troubleshooting or support.
+NemoClaw does not read them to restore a deployment.
+
+| Location under the state directory | Purpose |
+|---|---|
+| `intent.json.backup` | `intent.json` from before the last operation that changed it; NemoClaw never reads it |
+| `terraform.tfstate.backup` | OpenTofu's copy of the previous state file; NemoClaw never reads it |
+| `diagnostics/` | Provider-recorded backend messages from failed operations |
+
+### Written Again by NemoClaw
+
+NemoClaw recreates these files on the next command from the bundle and the desired-state YAML.
+Leave them out of backups, and do not copy `deployment.lock`.
+
+| Location under the state directory | Purpose |
+|---|---|
+| `main.tf.json`, `providers.tfrc` | SDK-generated OpenTofu graph and provider configuration |
+| `.terraform/`, `.terraform.lock.hcl` | OpenTofu provider installation directory and lock file |
+| `apply.plan`, `destroy.plan`, `gateway.plan` | Saved OpenTofu plans written during an operation (`gateway.plan` is removed after checking a stopped gateway) |
+| `.helm/` | Helm provider registry, repository, cache, and plugin paths for a managed Kubernetes or OpenShift gateway |
+| `openshell/` | Bundled `openshell` CLI profile and session cache written by `nemoclaw osh` |
+| `deployment.lock` | Local file lock that excludes concurrent NemoClaw operations on this state directory |
 
 The [state store](../../crates/nemoclaw-sdk/src/state/mod.rs), [deployment lifecycle](../../crates/nemoclaw-sdk/src/deployment/mod.rs), and [OpenTofu configuration](../../crates/nemoclaw-sdk/src/deployment/opentofu.rs) define these files.
 Keep the whole directory after failure.
@@ -31,6 +57,84 @@ Deleting state doesn't establish that its runtime resources are absent.
 The local lock doesn't exclude other clients of the same gateway.
 State records carry a format version.
 The SDK rejects a different version without rewriting the directory or adopting its resources.
+
+## Backing Up and Restoring Deployment State
+
+Back up the files under [Needed to Restore](#needed-to-restore) together with the deployment's desired-state YAML and matching NemoClaw bundle.
+
+### Taking a Consistent Backup
+
+Take a backup only after an `apply` or `destroy` finishes, while no NemoClaw command is running against that state directory.
+Copying files while an operation is running can pair a newer `intent.json` with an older `terraform.tfstate`, or miss resources created after the copy starts.
+
+From the directory that holds `.nemoclaw` and `deployment.yaml` (replace `.nemoclaw` if you use `--state-dir`), you can coordinate a Linux backup with NemoClaw's file lock by holding `deployment.lock` with `flock` while archiving the needed files:
+
+```sh
+flock --shared --nonblock .nemoclaw/deployment.lock sh -c '
+  set -eu
+  umask 077
+  set -- intent.json terraform.tfstate
+  if [ -f .nemoclaw/helm-recovery.json ]; then
+    set -- "$@" helm-recovery.json
+  fi
+  if [ -d .nemoclaw/kubernetes ]; then
+    set -- "$@" kubernetes
+  fi
+  tmp=$(mktemp ./state-backup.tar.XXXXXX)
+  trap "rm -f -- \"\$tmp\"" EXIT
+  trap "rm -f -- \"\$tmp\"; exit 129" HUP
+  trap "rm -f -- \"\$tmp\"; exit 130" INT
+  trap "rm -f -- \"\$tmp\"; exit 143" TERM
+  tar -cf "$tmp" -C .nemoclaw "$@"
+  mv -f -T -- "$tmp" state-backup.tar
+'
+```
+
+If another `nemoclaw` command already holds `deployment.lock`, `flock --nonblock` exits without creating an archive.
+The command writes to a temporary file first and replaces `state-backup.tar` only after `tar` succeeds, leaving any previous archive intact if archiving fails.
+While `flock` holds the shared lock, any concurrent `nemoclaw` command on that state directory fails immediately instead of writing partial state.
+
+Treat every state backup as sensitive:
+
+- `kubernetes/` holds the managed Kubernetes ownership receipt (`receipt.json`), development issuer private keys (`auth/`), and cached gateway client TLS credentials (`client/`), and `terraform.tfstate` records cluster and gateway bindings.
+- Encrypt the archive at rest, keep owner-only permissions (`0700` on directories and `0600` on files), and keep backups separate from public diagnostics.
+
+### Restoring Into an Empty Directory
+
+Restore into a new, empty directory rather than writing over an existing state directory.
+Before restoring, make sure you have the same desired-state YAML, the matching NemoClaw bundle, and any credential environment variables that `plan` reads from the configuration.
+
+From the directory that holds `state-backup.tar` and `deployment.yaml`:
+
+1. Create an empty destination directory with owner-only permissions and extract only the files from [Needed to Restore](#needed-to-restore):
+
+   ```sh
+   (
+     umask 077
+     mkdir -m 0700 restored-state &&
+     tar -xf state-backup.tar -C restored-state
+   )
+   ```
+
+   Do not copy `deployment.lock` or files from [Written Again by NemoClaw](#written-again-by-nemoclaw).
+2. Preview the restored state with the same desired-state YAML and matching NemoClaw bundle:
+
+   ```sh
+   nemoclaw plan --state-dir restored-state deployment.yaml
+   ```
+
+   After restoring a backup of an applied deployment, expect `No resource changes planned.` when the runtime has not changed since the backup was taken.
+   If `plan` fails or reports unexpected changes, stop without running `apply` or `destroy`, keep the original state directory, and refer to [Updates and Recovery](usage.md#updates-and-recovery).
+3. Retire the old state directory before running `apply` or `destroy` from the restored directory.
+   `deployment.lock` protects only its own directory; two copies of the same state directory pointing at the same gateway or cluster do not exclude each other and can diverge.
+
+### Backup Limits
+
+- A backup records only the bindings that existed when it was taken.
+  Resources created, replaced, or destroyed after the backup are unknown to the restored state, so planning or applying an older backup can miss newer resources or conflict with existing bindings; refer to [#14952](https://github.com/NVIDIA/NemoClaw/issues/14952) and [#15001](https://github.com/NVIDIA/NemoClaw/issues/15001).
+- State records carry a format version that must match the bundle used to restore them.
+- Moving deployment state to another host is unqualified.
+- Restoring a managed Kubernetes or OpenShift state directory against a live cluster is not yet covered by an automated test and remains unqualified; refer to [#14995](https://github.com/NVIDIA/NemoClaw/issues/14995).
 
 ## Agent Files
 
